@@ -1,9 +1,26 @@
 import os
 from pathlib import Path
 from uuid import uuid4
-
+import json
 import pytest
+from datetime import datetime, timezone
+from time import perf_counter
+import sys
 
+def save_run_record(report_dir, record):
+    """保存本次运行记录。"""
+    record_path = report_dir / "result.json"
+
+    record_path.write_text(
+        json.dumps(
+            record,
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    return record_path
 
 @pytest.mark.e2e
 @pytest.mark.real_model
@@ -27,6 +44,20 @@ def test_real_model_creates_utf8_file():
 
     assert not target.exists()
 
+    started_counter = perf_counter()
+
+    record = {
+        "run_id": run_id,
+        "test_name": "test_real_model_creates_utf8_file",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "status": "running",
+        "duration_seconds": None,
+        "base_url": "http://127.0.0.1:8502",
+        "target_file": str(target),
+        "content_matches": None,
+        "error": None,
+    }
+
     task = (
         f"请仅创建文件：{target}\n"
         f"使用UTF-8编码，正文必须是：\n{expected}\n"
@@ -47,7 +78,7 @@ def test_real_model_creates_utf8_file():
 
         try:
             page.goto(
-                "http://127.0.0.1:8502",
+                record["base_url"],
                 wait_until="domcontentloaded",
             )
 
@@ -70,14 +101,24 @@ def test_real_model_creates_utf8_file():
             assert target.is_file(), f"目标文件未创建：{target}"
 
             actual = target.read_text(encoding="utf-8")
-            assert actual.rstrip("\r\n") == expected
+            record["content_matches"] = (
+                actual.rstrip("\r\n") == expected
+            )
+            assert record["content_matches"] is True
 
             page.screenshot(
                 path=str(report_dir / "success.png"),
                 full_page=True,
             )
 
-        except Exception:
+            record["status"] = "passed"
+
+        except Exception as exc:
+            record["status"] = "failed"
+            record["error"] = {
+                "type": type(exc).__name__,
+                "message": str(exc),
+            }
             # 失败时尝试停止仍在运行的任务
             if submitted:
                 try:
@@ -100,9 +141,49 @@ def test_real_model_creates_utf8_file():
             raise
 
         finally:
+            # 保存已有异常，避免被后续清理问题掩盖
+            original_error = sys.exception()
+            cleanup_errors = []
+
             try:
                 context.tracing.stop(
                     path=str(report_dir / "trace.zip")
                 )
-            finally:
+            except Exception as exc:
+                cleanup_errors.append(f"保存 trace 失败：{exc}")
+
+            try:
                 browser.close()
+            except Exception as exc:
+                cleanup_errors.append(f"关闭浏览器失败：{exc}")
+
+            record["duration_seconds"] = round(
+                perf_counter() - started_counter,
+                3,
+            )
+            record["cleanup_errors"] = cleanup_errors
+
+            if cleanup_errors:
+                record["status"] = "failed"
+
+            # 中断等情况未经过普通 Exception 分支时，补充状态
+            if original_error is not None:
+                record["status"] = "failed"
+                if record["error"] is None:
+                    record["error"] = {
+                        "type": type(original_error).__name__,
+                        "message": str(original_error),
+                    }
+
+            try:
+                save_run_record(report_dir, record)
+            except Exception as exc:
+                if original_error is None:
+                    raise
+                print(
+                    f"运行记录保存失败：{exc}",
+                    file=sys.stderr,
+                )
+
+            if cleanup_errors and original_error is None:
+                raise RuntimeError("; ".join(cleanup_errors))
